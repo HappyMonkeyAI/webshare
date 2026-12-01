@@ -8,7 +8,7 @@
 }
 
 .drop-zone {
-  min-height: 320px;
+  min-height: 260px;
   border: 2px dashed var(--bs-border-color);
   border-radius: 1rem;
   cursor: pointer;
@@ -100,6 +100,123 @@
 
 .file-name {
   font-weight: 500;
+}
+
+.link-input {
+  font-size: max(1rem, 1em);
+  min-height: 44px;
+}
+
+.recent-tablist {
+  display: flex;
+  overflow-x: auto;
+  flex-wrap: nowrap;
+  gap: 0.25rem;
+}
+
+.recent-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  padding: 0.75rem 0.65rem;
+  border: 0;
+  background: none;
+  font-weight: 500;
+  color: var(--bs-secondary-color);
+  white-space: nowrap;
+  flex: none;
+}
+
+.recent-tab:hover,
+.recent-tab:focus-visible {
+  color: var(--bs-body-color);
+}
+
+.recent-tab:focus-visible {
+  outline: 3px solid var(--bs-primary);
+  outline-offset: -3px;
+}
+
+.recent-tab[aria-selected="true"] {
+  color: var(--bs-primary);
+}
+
+.recent-tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 3px solid var(--bs-primary);
+}
+
+.recent-tab[aria-selected="true"] .badge {
+  background-color: var(--bs-primary-bg-subtle) !important;
+  color: var(--bs-primary-text-emphasis) !important;
+}
+
+[role="tabpanel"] {
+  padding: 0;
+  border: 0;
+  margin: 0;
+}
+
+.link-item-anchor {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  flex-grow: 1;
+  min-width: 0;
+  padding: 0.75rem 1rem;
+  border: 0;
+  background: none;
+  text-align: start;
+  text-decoration: none;
+  color: inherit;
+}
+
+.link-item-anchor:hover,
+.link-item-anchor:focus-visible {
+  background-color: var(--bs-tertiary-bg);
+}
+
+.link-item-anchor:focus-visible {
+  outline: 3px solid var(--bs-primary);
+  outline-offset: -3px;
+}
+
+.link-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 2rem;
+  min-height: 2rem;
+  border: 0;
+  border-radius: 0.5rem;
+  background: none;
+  color: var(--bs-secondary-color);
+  font-size: 0.95rem;
+  flex-shrink: 0;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.link-copy-btn:hover,
+.link-copy-btn:focus-visible {
+  background-color: var(--bs-secondary-bg);
+  color: var(--bs-body-color);
+}
+
+.link-copy-btn:focus-visible {
+  outline: 3px solid var(--bs-primary);
+  outline-offset: -3px;
+}
+
+.link-copy-btn[data-copied] {
+  color: var(--bs-success);
+  background-color: var(--bs-success-bg-subtle);
+}
+
+.link-copy-btn[data-failed] {
+  color: var(--bs-danger);
+  background-color: var(--bs-danger-bg-subtle);
 }
 
 .file-delete-btn {

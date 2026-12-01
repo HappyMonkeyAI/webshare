@@ -116,6 +116,71 @@ try {
   const emptyRes = await fetch(`${BASE}/api/files`, { method: 'POST', body: new FormData() });
   assert.equal(emptyRes.status, 400, 'empty upload is rejected');
 
+  // --- Links API ---
+  const initialLinks = await (await fetch(`${BASE}/api/links`)).json();
+  assert.deepEqual(initialLinks, [], 'links list is initially empty');
+
+  const invalidLinkPayloads = [
+    {},
+    { url: '' },
+    { url: 'not a url' },
+    { url: 'javascript:alert(1)' },
+    { url: 'file:///etc/passwd' },
+    { url: `https://example.com/${'a'.repeat(4090)}` },
+  ];
+  for (const payload of invalidLinkPayloads) {
+    const badRes = await fetch(`${BASE}/api/links`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    assert.equal(badRes.status, 400, `invalid link payload rejected: ${JSON.stringify(payload).slice(0, 40)}`);
+  }
+
+  const badJsonRes = await fetch(`${BASE}/api/links`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{bad json',
+  });
+  assert.equal(badJsonRes.status, 400, 'malformed JSON body returns 400');
+
+  const link1Res = await fetch(`${BASE}/api/links`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://example.com/docs?q=1' }),
+  });
+  assert.equal(link1Res.status, 201, 'creating https link returns 201');
+  const link1 = await link1Res.json();
+  assert.match(link1.id, /^[a-f0-9]{16}$/, 'link id is 16 hex chars');
+  assert.equal(link1.url, 'https://example.com/docs?q=1');
+  assert.equal(link1.host, 'example.com');
+  assert.ok(link1.createdAt, 'link includes createdAt');
+
+  const link2Res = await fetch(`${BASE}/api/links`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'http://localhost:8080/app' }),
+  });
+  assert.equal(link2Res.status, 201, 'creating http link returns 201');
+  const link2 = await link2Res.json();
+  assert.equal(link2.host, 'localhost:8080');
+
+  const linksList = await (await fetch(`${BASE}/api/links`)).json();
+  assert.equal(linksList.length, 2, 'links list returns both links');
+  assert.equal(linksList[0].id, link2.id, 'links list is sorted newest first');
+
+  const delLinkMissing = await fetch(`${BASE}/api/links/${'0'.repeat(16)}`, { method: 'DELETE' });
+  assert.equal(delLinkMissing.status, 404, 'deleting unknown link returns 404');
+
+  const delLinkTraversal = await fetch(`${BASE}/api/links/..%2f..%2fserver.js`, { method: 'DELETE' });
+  assert.equal(delLinkTraversal.status, 404, 'link id traversal is rejected');
+
+  const delLink1 = await fetch(`${BASE}/api/links/${link1.id}`, { method: 'DELETE' });
+  assert.equal(delLink1.status, 204, 'deleting link returns 204');
+  const linksAfterDel = await (await fetch(`${BASE}/api/links`)).json();
+  assert.equal(linksAfterDel.length, 1, 'deleted link is removed from list');
+  assert.equal(linksAfterDel[0].id, link2.id);
+
   const sseAbort = new AbortController();
   const sseRes = await fetch(`${BASE}/api/events`, { signal: sseAbort.signal });
   assert.equal(sseRes.status, 200, 'sse endpoint is reachable');
@@ -130,7 +195,7 @@ try {
         const { value, done } = await sseReader.read();
         if (done) return;
         sseText += decoder.decode(value, { stream: true });
-        if (sseText.includes('files-changed')) return;
+        if (sseText.includes('files-changed') && sseText.includes('links-changed')) return;
       }
     } catch {
       // aborted after the assertions below
@@ -142,6 +207,13 @@ try {
   const sseUpload = await fetch(`${BASE}/api/files`, { method: 'POST', body: sseForm });
   assert.equal(sseUpload.status, 201, 'upload after sse connect succeeds');
 
+  const sseLinkCreate = await fetch(`${BASE}/api/links`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://example.org/sse-link' }),
+  });
+  assert.equal(sseLinkCreate.status, 201, 'link create after sse connect succeeds');
+
   await Promise.race([
     sseRead,
     new Promise((_, reject) => setTimeout(() => reject(new Error('SSE broadcast timed out')), 5000)),
@@ -149,9 +221,22 @@ try {
   sseAbort.abort();
   assert.ok(sseText.includes('event: connected'), 'sse connection event received');
   assert.ok(sseText.includes('event: files-changed'), 'sse files-changed event received');
+  assert.ok(sseText.includes('event: links-changed'), 'sse links-changed event received');
 
   await waitForLockServer();
   assert.equal((await fetch(`${LOCK_BASE}/api/files`)).status, 401, 'unauthenticated list is rejected');
+  assert.equal((await fetch(`${LOCK_BASE}/api/links`)).status, 401, 'unauthenticated links list is rejected');
+  assert.equal(
+    (
+      await fetch(`${LOCK_BASE}/api/links`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://example.com' }),
+      })
+    ).status,
+    401,
+    'unauthenticated link create is rejected'
+  );
   const lockStatus = await (await fetch(`${LOCK_BASE}/api/auth/status`)).json();
   assert.deepEqual(lockStatus, { enabled: true, authorized: false }, 'status reports locked without a session');
 
@@ -198,6 +283,26 @@ try {
     'unauthenticated download is rejected'
   );
 
+  const lockedLinkRes = await fetch(`${LOCK_BASE}/api/links`, {
+    method: 'POST',
+    headers: { ...authedHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: 'https://example.com/locked' }),
+  });
+  assert.equal(lockedLinkRes.status, 201, 'authenticated link create succeeds');
+  const lockedLink = await lockedLinkRes.json();
+  const lockedLinksList = await fetch(`${LOCK_BASE}/api/links`, { headers: authedHeaders });
+  assert.equal(lockedLinksList.status, 200, 'authenticated links list succeeds');
+  assert.equal(
+    (await fetch(`${LOCK_BASE}/api/links/${lockedLink.id}`, { method: 'DELETE' })).status,
+    401,
+    'unauthenticated link delete is rejected'
+  );
+  assert.equal(
+    (await fetch(`${LOCK_BASE}/api/links/${lockedLink.id}`, { method: 'DELETE', headers: authedHeaders })).status,
+    204,
+    'authenticated link delete succeeds'
+  );
+
   const logoutRes = await fetch(`${LOCK_BASE}/api/auth/logout`, {
     method: 'POST',
     headers: authedHeaders,
@@ -206,7 +311,7 @@ try {
   const afterLogout = await (await fetch(`${LOCK_BASE}/api/auth/status`)).json();
   assert.deepEqual(afterLogout, { enabled: true, authorized: false }, 'session is invalidated by logout');
 
-  console.log('PASS: api test — upload, list, preview, download, encoding, 404s, delete, pin lock');
+  console.log('PASS: api test — upload, list, preview, download, encoding, 404s, delete, links, sse, pin lock');
 } finally {
   server.kill('SIGTERM');
   lockServer.kill('SIGTERM');

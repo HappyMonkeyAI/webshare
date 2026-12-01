@@ -27,11 +27,23 @@ const fixtures = [
   },
 ];
 
+const linkFixtures = [
+  {
+    id: 'eeee5555ffff6666',
+    url: 'https://example.com/guide?ref=lan',
+    host: 'example.com',
+    createdAt: new Date(Date.now() - 2 * 60 * 1000).toISOString(),
+  },
+];
+
 let modalShown = 0;
 let modalHidden = 0;
 let fetchedUrls = [];
 let deleteCalled = null;
 let sentForms = [];
+let copiedTexts = [];
+let linkState = linkFixtures.map((l) => ({ ...l }));
+let nextLinkSeq = 1;
 const sseHandlers = new Map();
 
 const dom = new JSDOM(html, {
@@ -43,6 +55,15 @@ const { window } = dom;
 
 window.confirm = () => true;
 window.alert = () => {};
+Object.defineProperty(window.navigator, 'clipboard', {
+  configurable: true,
+  value: {
+    writeText: (text) => {
+      copiedTexts.push(text);
+      return Promise.resolve();
+    },
+  },
+});
 
 window.bootstrap = {
   Modal: class {
@@ -67,16 +88,44 @@ window.EventSource = class {
 };
 
 window.fetch = (url, opts = {}) => {
-  fetchedUrls.push(String(url));
+  const target = String(url);
+  fetchedUrls.push(target);
   if (opts.method === 'DELETE') {
-    deleteCalled = String(url);
+    deleteCalled = target;
+    if (target.startsWith('/api/links/')) {
+      const id = target.split('/').pop();
+      linkState = linkState.filter((l) => l.id !== id);
+    }
     return Promise.resolve({ ok: true, status: 204 });
   }
-  if (String(url) === '/api/auth/status') {
+  if (target === '/api/auth/status') {
     return Promise.resolve({
       ok: true,
       status: 200,
       json: () => Promise.resolve({ enabled: false, authorized: true }),
+    });
+  }
+  if (target === '/api/links' && opts.method === 'POST') {
+    const body = JSON.parse(opts.body);
+    const parsed = new URL(body.url);
+    const created = {
+      id: String(nextLinkSeq++).padStart(16, 'a'),
+      url: parsed.href,
+      host: parsed.host,
+      createdAt: new Date().toISOString(),
+    };
+    linkState = [created, ...linkState];
+    return Promise.resolve({
+      ok: true,
+      status: 201,
+      json: () => Promise.resolve(created),
+    });
+  }
+  if (target === '/api/links') {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve(linkState),
     });
   }
   return Promise.resolve({
@@ -248,7 +297,7 @@ assert.ok(
 const pastedFile = new window.File(['pasted-bytes'], 'pasted.png', { type: 'image/png' });
 const pasteEvent = new window.Event('paste', { bubbles: true, cancelable: true });
 Object.defineProperty(pasteEvent, 'clipboardData', {
-  value: { files: [pastedFile] },
+  value: { files: [pastedFile], getData: () => '' },
 });
 window.document.dispatchEvent(pasteEvent);
 await new Promise((resolve) => window.setTimeout(resolve, 50));
@@ -257,8 +306,127 @@ const [pasteForm] = sentForms;
 assert.ok(pasteForm.has('files'), 'pasted file is added to the upload form');
 assert.equal(pasteForm.get('files').name, 'pasted.png', 'pasted file keeps its name');
 
+// --- Tabs & Links UI ---
+const filesTab = window.document.getElementById('files-tab');
+const linksTab = window.document.getElementById('links-tab');
+const filesPanel = window.document.getElementById('files-panel');
+const linksPanel = window.document.getElementById('links-panel');
+const linkList = window.document.getElementById('link-list');
+const linksEmptyState = window.document.getElementById('links-empty-state');
+
+assert.equal(window.document.getElementById('files-count').textContent, '0', 'files count matches current list');
+assert.equal(window.document.getElementById('links-count').textContent, '1', 'links count matches initial fixtures');
+assert.equal(filesTab.getAttribute('aria-selected'), 'true', 'files tab is initially selected');
+assert.equal(linksTab.getAttribute('aria-selected'), 'false', 'links tab is initially unselected');
+assert.ok(!filesPanel.hasAttribute('hidden'), 'files panel is initially visible');
+assert.ok(linksPanel.hasAttribute('hidden'), 'links panel is initially hidden');
+
+// Switch to Links tab with keyboard arrow navigation
+filesTab.focus();
+filesTab.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+assert.equal(linksTab.getAttribute('aria-selected'), 'true', 'ArrowRight selects links tab');
+assert.equal(filesTab.getAttribute('aria-selected'), 'false', 'ArrowRight deselects files tab');
+assert.ok(!linksPanel.hasAttribute('hidden'), 'links panel becomes visible');
+assert.ok(filesPanel.hasAttribute('hidden'), 'files panel becomes hidden');
+
+// Verify rendered link row
+assert.equal(linkList.children.length, 1, 'renders one row per link');
+const firstLinkAnchor = linkList.children[0].querySelector('a.link-item-anchor');
+assert.equal(firstLinkAnchor.getAttribute('href'), 'https://example.com/guide?ref=lan');
+assert.equal(firstLinkAnchor.getAttribute('target'), '_blank');
+assert.equal(firstLinkAnchor.getAttribute('rel'), 'noopener noreferrer');
+
+// Copy button
+const copyBtn = linkList.children[0].querySelector('button.link-copy-btn');
+copyBtn.click();
+await new Promise((resolve) => window.setTimeout(resolve, 20));
+assert.deepEqual(copiedTexts, ['https://example.com/guide?ref=lan'], 'copy button writes link URL to clipboard');
+assert.ok(copyBtn.hasAttribute('data-copied'), 'copy button indicates copied state');
+assert.match(window.document.getElementById('copy-status').textContent, /^Copied/, 'copy status live region updates');
+
+// Switch back with ArrowLeft
+linksTab.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+assert.equal(filesTab.getAttribute('aria-selected'), 'true', 'ArrowLeft selects files tab');
+
+// Submit invalid URL in form
+const linkForm = window.document.getElementById('link-form');
+const linkInput = window.document.getElementById('link-input');
+linkInput.value = 'not a url';
+linkForm.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+await new Promise((resolve) => window.setTimeout(resolve, 20));
+assert.equal(linkInput.getAttribute('aria-invalid'), 'true', 'invalid URL sets aria-invalid on link input');
+assert.equal(linkList.children.length, 1, 'invalid URL is not submitted');
+
+// Submit bare hostname in form (should normalize to https:// and switch to Links tab)
+linkInput.value = 'docs.example.org/start';
+linkForm.dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+await new Promise((resolve) => window.setTimeout(resolve, 50));
+assert.equal(linkInput.value, '', 'link input clears after successful submit');
+assert.equal(linksTab.getAttribute('aria-selected'), 'true', 'submitting a link activates links tab');
+assert.equal(linkList.children.length, 2, 'newly submitted link appears in list');
+assert.equal(window.document.getElementById('links-count').textContent, '2', 'links count badge updates');
+
+// Global paste of non-URL text should be ignored
+const textPasteEvent = new window.Event('paste', { bubbles: true, cancelable: true });
+Object.defineProperty(textPasteEvent, 'clipboardData', {
+  value: { files: [], getData: (type) => (type === 'text/plain' ? 'hello world' : '') },
+});
+window.document.dispatchEvent(textPasteEvent);
+await new Promise((resolve) => window.setTimeout(resolve, 20));
+assert.equal(linkList.children.length, 2, 'pasting plain text does not add a link');
+
+// Paste inside #link-input should not auto-submit via global paste handler
+const inputPasteEvent = new window.Event('paste', { bubbles: true, cancelable: true });
+Object.defineProperty(inputPasteEvent, 'clipboardData', {
+  value: { files: [], getData: (type) => (type === 'text/plain' ? 'https://ignored-in-input.example/' : '') },
+});
+linkInput.dispatchEvent(inputPasteEvent);
+await new Promise((resolve) => window.setTimeout(resolve, 20));
+assert.equal(linkList.children.length, 2, 'pasting inside link input does not double-trigger global paste');
+
+// Global paste of valid URL adds a link
+const urlPasteEvent = new window.Event('paste', { bubbles: true, cancelable: true });
+Object.defineProperty(urlPasteEvent, 'clipboardData', {
+  value: { files: [], getData: (type) => (type === 'text/plain' ? 'https://pasted.example.com/item' : '') },
+});
+window.document.dispatchEvent(urlPasteEvent);
+await new Promise((resolve) => window.setTimeout(resolve, 50));
+assert.equal(linkList.children.length, 3, 'pasting a valid URL adds a link');
+
+// Drag-and-drop URL onto drop zone adds a link
+const dropUrlEvent = new window.Event('drop', { bubbles: true, cancelable: true });
+Object.defineProperty(dropUrlEvent, 'dataTransfer', {
+  value: {
+    files: [],
+    getData: (type) => (type === 'text/uri-list' ? '# comment\nhttps://dropped.example.com/page\n' : ''),
+  },
+});
+window.document.getElementById('drop-zone').dispatchEvent(dropUrlEvent);
+await new Promise((resolve) => window.setTimeout(resolve, 50));
+assert.equal(linkList.children.length, 4, 'dropping a URL adds a link');
+
+// SSE links-changed event refreshes links
+const linkFetchBeforeSse = fetchedUrls.filter((u) => u === '/api/links').length;
+assert.ok(sseHandlers.has('links-changed'), 'app subscribes to SSE links-changed events');
+sseHandlers.get('links-changed')();
+await new Promise((resolve) => window.setTimeout(resolve, 50));
+assert.ok(
+  fetchedUrls.filter((u) => u === '/api/links').length > linkFetchBeforeSse,
+  'SSE links-changed event triggers a links refresh'
+);
+
+// Delete all links and verify empty state
+while (linkList.children.length > 0) {
+  const beforeCount = linkList.children.length;
+  linkList.children[0].querySelector('button.file-delete-btn').click();
+  await new Promise((resolve) => window.setTimeout(resolve, 30));
+  assert.equal(linkList.children.length, beforeCount - 1, 'deleting a link removes it from the list');
+}
+assert.ok(!linksEmptyState.classList.contains('d-none'), 'links empty state is shown when all links are deleted');
+assert.equal(window.document.getElementById('links-count').textContent, '0', 'links count returns to 0');
+
 window.close();
-console.log('PASS: frontend smoke test — list rendering, refresh, modal, previews, download links, delete, paste');
+console.log('PASS: frontend smoke test — list rendering, refresh, modal, previews, download links, delete, paste, tabs, links');
 
 let authed = false;
 let postedPins = [];
@@ -304,6 +472,13 @@ w2.fetch = (url, opts = {}) => {
       json: () => Promise.resolve({ enabled: true, authorized: true }),
     });
   }
+  if (String(url) === '/api/links') {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve(linkFixtures),
+    });
+  }
   return Promise.resolve({
     ok: true,
     status: 200,
@@ -320,6 +495,11 @@ assert.equal(
   0,
   'file list is not loaded while locked'
 );
+assert.equal(
+  w2.document.getElementById('link-list').children.length,
+  0,
+  'link list is not loaded while locked'
+);
 
 const pinInput = w2.document.getElementById('pin-input');
 pinInput.value = '4242';
@@ -333,6 +513,11 @@ assert.equal(
   w2.document.getElementById('file-list').children.length,
   2,
   'file list loads after unlocking'
+);
+assert.equal(
+  w2.document.getElementById('link-list').children.length,
+  1,
+  'link list loads after unlocking'
 );
 assert.ok(
   !w2.document.getElementById('lock-btn').classList.contains('d-none'),
