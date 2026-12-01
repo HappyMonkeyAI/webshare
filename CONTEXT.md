@@ -5,10 +5,10 @@ task. Keep it in sync with the code.
 
 ## What this is
 
-A dependency-light LAN file-sharing web app. A Node/Express server serves a
-static single-page frontend and a small REST API. Uploaded files live in
-`uploads/`; their metadata lives in `uploads/index.json`. No database, no
-accounts, no cloud.
+A dependency-light LAN file- and link-sharing web app. A Node/Express server
+serves a static single-page frontend and a small REST API. Uploaded files live
+in `uploads/`; file metadata lives in `uploads/index.json` and shared links live
+in `uploads/links.json`. No database, no accounts, no cloud.
 
 ## Stack
 
@@ -35,7 +35,7 @@ No build step, no bundler, no TypeScript.
 - `public/js/app.js` — all client logic.
 - `public/css/style.css` — custom styles on top of Bootstrap.
 - `public/vendor/` — vendored Bootstrap/bootstrap-icons assets.
-- `uploads/` — file blobs (id = filename) + `index.json` metadata.
+- `uploads/` — file blobs (id = filename), `index.json` file metadata, and `links.json` shared links.
 - `test/` — `api.mjs`, `frontend-smoke.mjs`.
 - `docs/adr/` — architecture decision records.
 
@@ -62,8 +62,8 @@ No build step, no bundler, no TypeScript.
 - Do **not** introduce a build step or bundler; the frontend is plain JS.
 - Do **not** re-invent upload handling: Multer is already wired with a 5 GB
   limit and hex-id naming.
-- Do **not** break the SSE contract: every index mutation must `broadcast('files-changed', ...)`.
-- Do **not** trust raw ids: `findEntry` only accepts `/^[a-f0-9]{16}$/`.
+- Do **not** break the SSE contract: every index or links mutation must `broadcast('files-changed', ...)` or `broadcast('links-changed', ...)`.
+- Do **not** trust raw ids: `findEntry` and `findLink` only accept `/^[a-f0-9]{16}$/`.
 - Do **not** disable or gut the test suite; keep `npm test` green.
 
 ## Known constraints / gotchas

@@ -8,6 +8,7 @@ const PORT = process.env.PORT || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
 const UPLOAD_DIR = process.env.UPLOAD_DIR || path.join(__dirname, 'uploads');
 const INDEX_FILE = path.join(UPLOAD_DIR, 'index.json');
+const LINKS_FILE = path.join(UPLOAD_DIR, 'links.json');
 const APP_PIN = process.env.APP_PIN || '';
 
 const SESSION_COOKIE = 'webshare_session';
@@ -15,9 +16,9 @@ const sessions = new Set();
 
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
-function loadIndex() {
+function loadJsonArray(filePath) {
   try {
-    const raw = fs.readFileSync(INDEX_FILE, 'utf8');
+    const raw = fs.readFileSync(filePath, 'utf8');
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed : [];
   } catch {
@@ -25,14 +26,15 @@ function loadIndex() {
   }
 }
 
-let index = loadIndex();
+let index = loadJsonArray(INDEX_FILE);
+let links = loadJsonArray(LINKS_FILE);
 
 const sseClients = new Set();
 
-function saveIndex() {
-  const tmp = `${INDEX_FILE}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(index, null, 2));
-  fs.renameSync(tmp, INDEX_FILE);
+function saveJsonAtomic(filePath, data) {
+  const tmp = `${filePath}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.renameSync(tmp, filePath);
 }
 
 function broadcast(event, data = {}) {
@@ -129,6 +131,42 @@ function findEntry(id) {
   return index.find((e) => e.id === id) || null;
 }
 
+function normalizeHttpUrl(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 4096) return null;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+    return null;
+  }
+  return parsed.href;
+}
+
+function publicLinkMeta(entry) {
+  let host = '';
+  try {
+    host = new URL(entry.url).host;
+  } catch {
+    host = '';
+  }
+  return {
+    id: entry.id,
+    url: entry.url,
+    host,
+    createdAt: entry.createdAt,
+  };
+}
+
+function findLink(id) {
+  if (!/^[a-f0-9]{16}$/.test(id)) return null;
+  return links.find((e) => e.id === id) || null;
+}
+
 app.post('/api/files', upload.array('files', 20), (req, res) => {
   const files = req.files || [];
   if (files.length === 0) {
@@ -142,7 +180,7 @@ app.post('/api/files', upload.array('files', 20), (req, res) => {
     uploadedAt: new Date().toISOString(),
   }));
   index = added.concat(index);
-  saveIndex();
+  saveJsonAtomic(INDEX_FILE, index);
   broadcast('files-changed', { count: added.length });
   res.status(201).json(added.map(publicMeta));
 });
@@ -165,7 +203,7 @@ app.delete('/api/files/:id', (req, res) => {
   }
 
   index = index.filter((e) => e.id !== entry.id);
-  saveIndex();
+  saveJsonAtomic(INDEX_FILE, index);
   broadcast('files-changed', { deleted: 1 });
   res.status(204).end();
 });
@@ -194,6 +232,36 @@ app.get('/api/files/:id', (req, res) => {
   fs.createReadStream(filePath).pipe(res);
 });
 
+app.get('/api/links', (_req, res) => {
+  res.json(links.map(publicLinkMeta));
+});
+
+app.post('/api/links', (req, res) => {
+  const url = normalizeHttpUrl(req.body && req.body.url);
+  if (!url) {
+    return res.status(400).json({ error: 'Please provide a valid http:// or https:// URL.' });
+  }
+  const entry = {
+    id: crypto.randomBytes(8).toString('hex'),
+    url,
+    createdAt: new Date().toISOString(),
+  };
+  links = [entry, ...links];
+  saveJsonAtomic(LINKS_FILE, links);
+  broadcast('links-changed', { count: 1 });
+  res.status(201).json(publicLinkMeta(entry));
+});
+
+app.delete('/api/links/:id', (req, res) => {
+  const entry = findLink(req.params.id);
+  if (!entry) return res.status(404).json({ error: 'Link not found.' });
+
+  links = links.filter((e) => e.id !== entry.id);
+  saveJsonAtomic(LINKS_FILE, links);
+  broadcast('links-changed', { deleted: 1 });
+  res.status(204).end();
+});
+
 app.get('/api/events', (req, res) => {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
@@ -210,6 +278,9 @@ app.use((err, _req, res, _next) => {
   if (err instanceof multer.MulterError) {
     const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 400;
     return res.status(status).json({ error: err.message });
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Invalid JSON body.' });
   }
   if (err) {
     return res.status(500).json({ error: 'Unexpected server error.' });

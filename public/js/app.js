@@ -4,8 +4,21 @@
   const dropZone = document.getElementById('drop-zone');
   const fileInput = document.getElementById('file-input');
   const browseBtn = document.getElementById('browse-btn');
+  const linkForm = document.getElementById('link-form');
+  const linkInput = document.getElementById('link-input');
+  const linkSubmitBtn = document.getElementById('link-submit-btn');
+  const tablist = document.querySelector('.recent-tablist');
+  const filesTab = document.getElementById('files-tab');
+  const linksTab = document.getElementById('links-tab');
+  const filesCount = document.getElementById('files-count');
+  const linksCount = document.getElementById('links-count');
+  const filesPanel = document.getElementById('files-panel');
+  const linksPanel = document.getElementById('links-panel');
   const fileList = document.getElementById('file-list');
+  const linkList = document.getElementById('link-list');
   const emptyState = document.getElementById('empty-state');
+  const linksEmptyState = document.getElementById('links-empty-state');
+  const copyStatus = document.getElementById('copy-status');
   const refreshBtn = document.getElementById('refresh-btn');
 
   const uploadStatus = document.getElementById('upload-status');
@@ -36,9 +49,33 @@
   const lockBtn = document.getElementById('lock-btn');
 
   const filesById = new Map();
+  const linksById = new Map();
+  const copyTimers = new WeakMap();
   let currentId = null;
+  let activeTab = 'files';
+  let lastCopyAnnouncement = '';
   let locked = true;
   let pinEnabled = false;
+
+  const tabs = [
+    { name: 'files', tab: filesTab, panel: filesPanel },
+    { name: 'links', tab: linksTab, panel: linksPanel },
+  ];
+
+  function selectTab(name, { focus = false } = {}) {
+    activeTab = name === 'links' ? 'links' : 'files';
+    for (const item of tabs) {
+      const selected = item.name === activeTab;
+      item.tab.setAttribute('aria-selected', String(selected));
+      item.tab.tabIndex = selected ? 0 : -1;
+      if (selected) {
+        item.panel.removeAttribute('hidden');
+        if (focus) item.tab.focus();
+      } else {
+        item.panel.setAttribute('hidden', 'until-found');
+      }
+    }
+  }
 
   function showLock() {
     locked = true;
@@ -117,6 +154,117 @@
     'application/pdf': '.pdf',
   };
 
+  function parseHttpUrl(raw, { allowBareHost = false } = {}) {
+    if (typeof raw !== 'string') return null;
+    let candidate = raw.trim();
+    if (!candidate || candidate.length > 4096 || /\s/.test(candidate)) return null;
+    if (
+      allowBareHost &&
+      !candidate.includes('://') &&
+      !/^[a-z][a-z0-9+.-]*:/i.test(candidate) &&
+      /^[a-z0-9-]+(\.[a-z0-9-]+)+([:/?#].*)?$/i.test(candidate)
+    ) {
+      candidate = `https://${candidate}`;
+    }
+    let parsed;
+    try {
+      parsed = new URL(candidate);
+    } catch {
+      return null;
+    }
+    if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || !parsed.hostname) {
+      return null;
+    }
+    return parsed.href;
+  }
+
+  function displayUrl(entry) {
+    try {
+      const parsed = new URL(entry.url);
+      let text = entry.url.replace(/^https?:\/\//i, '');
+      if (parsed.pathname === '/' && !parsed.search && !parsed.hash) {
+        text = text.replace(/\/$/, '');
+      }
+      return text;
+    } catch {
+      return entry.url.replace(/^https?:\/\//i, '');
+    }
+  }
+
+  function legacyCopy(text) {
+    const previousFocus = document.activeElement;
+    const field = document.createElement('textarea');
+    field.value = text;
+    field.setAttribute('readonly', '');
+    field.style.cssText = 'position:fixed;inset-block-start:0;opacity:0';
+    document.body.append(field);
+    field.select();
+    try {
+      return typeof document.execCommand === 'function' && document.execCommand('copy');
+    } catch {
+      return false;
+    } finally {
+      field.remove();
+      if (previousFocus && typeof previousFocus.focus === 'function') {
+        previousFocus.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function reportCopy(button, ok) {
+    clearTimeout(copyTimers.get(button));
+    button.removeAttribute('data-copied');
+    button.removeAttribute('data-failed');
+    const icon = button.querySelector('i');
+    if (icon) {
+      icon.className = ok ? 'bi bi-check-lg' : 'bi bi-exclamation-lg';
+    }
+    button.setAttribute(ok ? 'data-copied' : 'data-failed', '');
+
+    let message = ok ? 'Copied' : 'Copy failed';
+    if (message === lastCopyAnnouncement) message += '\u00A0';
+    lastCopyAnnouncement = message;
+    copyStatus.textContent = '';
+    copyStatus.textContent = message;
+
+    copyTimers.set(button, setTimeout(() => {
+      button.removeAttribute('data-copied');
+      button.removeAttribute('data-failed');
+      if (icon) icon.className = 'bi bi-clipboard';
+      copyStatus.textContent = '';
+    }, 2000));
+  }
+
+  async function copyLink(url, button) {
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(url);
+        copied = true;
+      } catch {
+        copied = legacyCopy(url);
+      }
+    } else {
+      copied = legacyCopy(url);
+    }
+    reportCopy(button, copied);
+  }
+
+  function extractDroppedUrl(dataTransfer) {
+    if (!dataTransfer) return null;
+    const uriList = dataTransfer.getData('text/uri-list');
+    if (uriList) {
+      for (const rawLine of uriList.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith('#')) continue;
+        const parsed = parseHttpUrl(line, { allowBareHost: false });
+        if (parsed) return parsed;
+      }
+    }
+    const plain = dataTransfer.getData('text/plain');
+    return parseHttpUrl(plain, { allowBareHost: false });
+  }
+
   function pasteFiles(e) {
     if (locked) return false;
     const items = e.clipboardData && e.clipboardData.files;
@@ -156,6 +304,7 @@
 
   function renderList(files) {
     fileList.replaceChildren();
+    filesCount.textContent = String(files.length);
     emptyState.classList.toggle('d-none', files.length > 0);
 
     for (const entry of files) {
@@ -312,6 +461,178 @@
     renderList(Array.from(filesById.values()));
   }
 
+  async function loadLinks() {
+    try {
+      const res = await fetch('/api/links');
+      if (res.status === 401) {
+        showLock();
+        return;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const linkEntries = await res.json();
+      linksById.clear();
+      linkEntries.forEach((entry) => linksById.set(entry.id, entry));
+      renderLinks(linkEntries);
+    } catch {
+      showStatus('Could not load the link list.', true);
+    }
+  }
+
+  function renderLinks(linkEntries) {
+    linkList.replaceChildren();
+    linksCount.textContent = String(linkEntries.length);
+    linksEmptyState.classList.toggle('d-none', linkEntries.length > 0);
+
+    for (const entry of linkEntries) {
+      const safeHref = parseHttpUrl(entry.url);
+      if (!safeHref) continue;
+
+      const label = displayUrl(entry);
+
+      const anchor = document.createElement('a');
+      anchor.className = 'link-item-anchor';
+      anchor.href = safeHref;
+      anchor.target = '_blank';
+      anchor.rel = 'noopener noreferrer';
+      anchor.title = safeHref;
+
+      const icon = document.createElement('span');
+      icon.className = 'type-icon';
+      const iconEl = document.createElement('i');
+      iconEl.className = 'bi bi-link-45deg';
+      iconEl.setAttribute('aria-hidden', 'true');
+      icon.appendChild(iconEl);
+      anchor.appendChild(icon);
+
+      const textWrap = document.createElement('div');
+      textWrap.className = 'flex-grow-1 min-w-0';
+
+      const name = document.createElement('div');
+      name.className = 'file-name link-url text-truncate';
+      name.textContent = label;
+
+      const meta = document.createElement('div');
+      meta.className = 'small text-muted text-truncate';
+      const ago = timeAgo(entry.createdAt);
+      meta.textContent = entry.host && label !== entry.host ? `${entry.host} · ${ago}` : ago;
+
+      textWrap.appendChild(name);
+      textWrap.appendChild(meta);
+      anchor.appendChild(textWrap);
+
+      const extIcon = document.createElement('i');
+      extIcon.className = 'bi bi-box-arrow-up-right text-muted small';
+      extIcon.setAttribute('aria-hidden', 'true');
+      anchor.appendChild(extIcon);
+
+      const copyButton = document.createElement('button');
+      copyButton.type = 'button';
+      copyButton.className = 'link-copy-btn';
+      copyButton.setAttribute('aria-label', `Copy link ${label}`);
+      copyButton.title = 'Copy link';
+      const copyIcon = document.createElement('i');
+      copyIcon.className = 'bi bi-clipboard';
+      copyIcon.setAttribute('aria-hidden', 'true');
+      copyButton.appendChild(copyIcon);
+      copyButton.addEventListener('click', () => copyLink(safeHref, copyButton));
+
+      const deleteButton = document.createElement('button');
+      deleteButton.type = 'button';
+      deleteButton.className = 'file-delete-btn';
+      deleteButton.setAttribute('aria-label', `Delete link ${label}`);
+      deleteButton.title = 'Delete link';
+      const deleteIcon = document.createElement('i');
+      deleteIcon.className = 'bi bi-x-lg';
+      deleteIcon.setAttribute('aria-hidden', 'true');
+      deleteButton.appendChild(deleteIcon);
+      deleteButton.addEventListener('click', () => deleteLink(entry.id));
+
+      const row = document.createElement('div');
+      row.className = 'file-item-row';
+      row.dataset.linkId = entry.id;
+      row.appendChild(anchor);
+      row.appendChild(copyButton);
+      row.appendChild(deleteButton);
+
+      const li = document.createElement('li');
+      li.className = 'list-group-item p-0';
+      li.appendChild(row);
+      linkList.appendChild(li);
+    }
+  }
+
+  async function addLink(rawUrl, { allowBareHost = false, fromForm = false } = {}) {
+    if (locked) return false;
+    const url = parseHttpUrl(rawUrl, { allowBareHost });
+    if (!url) {
+      if (fromForm) {
+        linkInput.setAttribute('aria-invalid', 'true');
+        showStatus('Enter a valid http:// or https:// link.', true);
+        linkInput.focus();
+      }
+      return false;
+    }
+
+    if (fromForm) linkInput.removeAttribute('aria-invalid');
+    linkSubmitBtn.disabled = true;
+    try {
+      const res = await fetch('/api/links', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url }),
+      });
+      if (res.status === 401) {
+        showLock();
+        return false;
+      }
+      if (!res.ok) {
+        let message = `Could not share link (HTTP ${res.status}).`;
+        try {
+          const body = await res.json();
+          if (body && body.error) message = body.error;
+        } catch { /* keep default message */ }
+        if (fromForm) linkInput.setAttribute('aria-invalid', 'true');
+        showStatus(message, true);
+        return false;
+      }
+      if (fromForm) linkInput.value = '';
+      showStatus('Link shared.');
+      selectTab('links');
+      await loadLinks();
+      return true;
+    } catch {
+      showStatus('Could not share link: network error.', true);
+      return false;
+    } finally {
+      linkSubmitBtn.disabled = false;
+    }
+  }
+
+  async function deleteLink(id) {
+    const entry = linksById.get(id);
+    const label = entry ? displayUrl(entry) : 'this link';
+    if (!window.confirm(`Delete link "${label}"? This cannot be undone.`)) return;
+
+    let res;
+    try {
+      res = await fetch(`/api/links/${id}`, { method: 'DELETE' });
+    } catch {
+      window.alert('Could not delete the link. Please try again.');
+      return;
+    }
+    if (res.status === 401) {
+      showLock();
+      return;
+    }
+    if (!res.ok) {
+      window.alert('Could not delete the link. Please try again.');
+      return;
+    }
+
+    linksById.delete(id);
+    renderLinks(Array.from(linksById.values()));
+  }
+
   function setProgress(fraction) {
     const pct = Math.round(fraction * 100);
     progressWrap.classList.remove('d-none');
@@ -353,6 +674,7 @@
       if (xhr.status >= 200 && xhr.status < 300) {
         const count = files.length;
         showStatus(`Uploaded ${count === 1 ? '1 file' : `${count} files`} successfully.`);
+        selectTab('files');
         loadList();
       } else {
         let message = `Upload failed (HTTP ${xhr.status}).`;
@@ -391,6 +713,33 @@
   browseBtn.addEventListener('click', openPicker);
   fileInput.addEventListener('change', () => uploadFiles(fileInput.files));
 
+  linkForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    addLink(linkInput.value, { allowBareHost: true, fromForm: true });
+  });
+
+  linkInput.addEventListener('input', () => {
+    linkInput.removeAttribute('aria-invalid');
+  });
+
+  for (const item of tabs) {
+    item.tab.addEventListener('click', () => selectTab(item.name));
+    item.panel.addEventListener('beforematch', () => selectTab(item.name));
+  }
+
+  tablist.addEventListener('keydown', (e) => {
+    const idx = tabs.findIndex((item) => item.name === activeTab);
+    if (idx === -1) return;
+    let nextIdx = null;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabs.length - 1;
+    if (nextIdx === null) return;
+    e.preventDefault();
+    selectTab(tabs[nextIdx].name, { focus: true });
+  });
+
   ['dragover', 'drop'].forEach((eventName) => {
     document.addEventListener(eventName, (e) => e.preventDefault());
   });
@@ -414,14 +763,30 @@
     if (locked) return;
     if (e.dataTransfer && e.dataTransfer.files.length > 0) {
       uploadFiles(e.dataTransfer.files);
+      return;
+    }
+    const droppedUrl = extractDroppedUrl(e.dataTransfer);
+    if (droppedUrl) {
+      addLink(droppedUrl);
     }
   });
 
   document.addEventListener('paste', (e) => {
-    pasteFiles(e);
+    if (pasteFiles(e)) return;
+    if (locked) return;
+    if (e.target && typeof e.target.closest === 'function' && e.target.closest('input, textarea, [contenteditable="true"]')) return;
+    const text = e.clipboardData && e.clipboardData.getData('text/plain');
+    const url = parseHttpUrl(text, { allowBareHost: false });
+    if (url) {
+      e.preventDefault();
+      addLink(url);
+    }
   });
 
-  refreshBtn.addEventListener('click', loadList);
+  refreshBtn.addEventListener('click', () => {
+    loadList();
+    loadLinks();
+  });
 
   prevFileBtn.addEventListener('click', () => step(-1));
   nextFileBtn.addEventListener('click', () => step(1));
@@ -440,7 +805,17 @@
     }
   });
 
-pinForm.addEventListener('submit', async (e) => {
+  let eventSource = null;
+
+  function startEvents() {
+    if (!eventSource && 'EventSource' in window) {
+      eventSource = new EventSource('/api/events');
+      eventSource.addEventListener('files-changed', () => loadList());
+      eventSource.addEventListener('links-changed', () => loadLinks());
+    }
+  }
+
+  pinForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     pinError.classList.add('d-none');
     const pin = pinInput.value;
@@ -456,7 +831,9 @@ pinForm.addEventListener('submit', async (e) => {
         pinEnabled = true;
         hideLock();
         lockBtn.classList.remove('d-none');
+        startEvents();
         loadList();
+        loadLinks();
         return;
       }
     } catch {
@@ -498,15 +875,30 @@ pinForm.addEventListener('submit', async (e) => {
         }
       })
       .catch(() => {});
+
+    const currentLinkIds = Array.from(linksById.keys()).join('\n');
+    fetch('/api/links')
+      .then((res) => {
+        if (res.status === 401) showLock();
+        return res.ok ? res.json() : null;
+      })
+      .then((linkEntries) => {
+        if (!linkEntries || locked) return;
+        const incomingIds = linkEntries.map((l) => l.id).join('\n');
+        if (incomingIds !== currentLinkIds || linkEntries.length !== linkList.children.length) {
+          linksById.clear();
+          linkEntries.forEach((l) => linksById.set(l.id, l));
+          renderLinks(linkEntries);
+        }
+      })
+      .catch(() => {});
   }, 15000);
 
   async function init() {
     if (!(await checkAuth())) return;
-    if ('EventSource' in window) {
-      const events = new EventSource('/api/events');
-      events.addEventListener('files-changed', () => loadList());
-    }
+    startEvents();
     loadList();
+    loadLinks();
   }
 
   init();
